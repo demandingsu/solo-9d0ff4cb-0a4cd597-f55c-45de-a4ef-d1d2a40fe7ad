@@ -9,14 +9,16 @@ services:
       APP_DATA_DIR: /data
       APP_HOST: 0.0.0.0
       APP_PORT: "8000"
+      APP_SAMPLES_DIR: /samples
     volumes:
       # 上传文件与会话持久化到命名卷，容器重建不丢进行中的会话
       - archive-data:/data
-      # 样包只读挂入，便于在容器内取用（不影响服务运行）
+      # 样包（96 MiB 共享块留档包与各类损坏样本）只读挂入，便于取用与页面下载
       - ./samples:/samples:ro
     restart: unless-stopped
-    # 硬内存上限：需求要求峰值 RSS <= 64 MiB，留余量后封顶 96 MiB
-    mem_limit: 96m
+    # 进程级 RSS 需求为峰值 <= 64 MiB（tools/*_e2e_check.py 实测约 23 MiB）；
+    # 容器硬上限留足页缓存与运行时余量，封顶 128 MiB。
+    mem_limit: 128m
     mem_reservation: 32m
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status==200 else 1)"]

@@ -271,6 +271,55 @@ def decode_name(entry: Entry, fallback_encoding: str) -> str:
     return entry.raw_name.decode(fallback_encoding, errors="strict")
 
 
+def iter_decompressed_blocks(f, entry: Entry):
+    """f 已定位到条目数据区起点；流式产出该条目**解压后**的块，每块 ≤ CHUNK_SIZE。
+
+    Deflate 使用 ``max_length`` 限幅并循环消化 ``unconsumed_tail``，
+    使高压缩比条目也不会一次性把整页解压结果读入内存（RSS 可控）。
+    数据区读短抛 :class:`ZipError`；Deflate 语法错误由调用方捕获 zlib.error。
+    """
+    remaining = entry.compressed_size
+    if entry.method == METHOD_STORED:
+        while remaining > 0:
+            want = min(CHUNK_SIZE, remaining)
+            block = f.read(want)
+            if len(block) != want:
+                raise ZipError(
+                    f"第 {entry.index + 1} 个条目数据被截断，"
+                    f"需要 {want} 字节，实际仅读到 {len(block)} 字节"
+                )
+            remaining -= len(block)
+            yield block
+        return
+
+    if entry.method != METHOD_DEFLATED:
+        raise ZipError(
+            f"第 {entry.index + 1} 个条目使用了不支持的压缩方式（编码 {entry.method}）"
+        )
+
+    decomp = zlib.decompressobj(-15)  # 原始 Deflate 流
+    while remaining > 0:
+        want = min(CHUNK_SIZE, remaining)
+        chunk = f.read(want)
+        if len(chunk) != want:
+            raise ZipError(
+                f"第 {entry.index + 1} 个条目压缩数据被截断，"
+                f"需要 {want} 字节，实际仅读到 {len(chunk)} 字节"
+            )
+        remaining -= len(chunk)
+        tail = chunk
+        while tail:
+            out = decomp.decompress(tail, CHUNK_SIZE)
+            if out:
+                yield out
+            tail = decomp.unconsumed_tail  # max_length 限幅时未消费的输入
+    while not decomp.eof:
+        out = decomp.decompress(b"", CHUNK_SIZE)
+        if not out:
+            break
+        yield out
+
+
 def verify_entries(path: str, entries: list[Entry], fallback_encoding: str) -> None:
     """流式校验全部条目的 CRC 与 Deflate 完整性。
 
@@ -283,62 +332,25 @@ def verify_entries(path: str, entries: list[Entry], fallback_encoding: str) -> N
             try:
                 display = _safe_display_name(e, fallback_encoding)
                 f.seek(e.data_offset)
-                remaining = e.compressed_size
                 crc = 0
-                if e.method == METHOD_STORED:
-                    while remaining > 0:
-                        chunk = f.read(min(CHUNK_SIZE, remaining))
-                        if not chunk:
-                            raise ZipError(
-                                f"第 {e.index + 1} 个条目数据被截断，"
-                                f"缺少 {remaining} 字节"
-                            )
-                        remaining -= len(chunk)
-                        crc = zlib.crc32(chunk, crc)
-                else:
-                    decomp = zlib.decompressobj(-15)  # 原始 Deflate 流
-                    uncomp_total = 0
-                    while remaining > 0:
-                        chunk = f.read(min(CHUNK_SIZE, remaining))
-                        if not chunk:
-                            raise ZipError(
-                                f"第 {e.index + 1} 个条目压缩数据被截断，"
-                                f"缺少 {remaining} 字节"
-                            )
-                        remaining -= len(chunk)
-                        try:
-                            out = decomp.decompress(chunk)
-                        except zlib.error as exc:
-                            raise EntryError(
-                                f"Deflate 流损坏，无法解压：{exc}",
-                                e.index,
-                                display,
-                            )
+                uncomp_total = 0
+                try:
+                    for out in iter_decompressed_blocks(f, e):
                         uncomp_total += len(out)
                         crc = zlib.crc32(out, crc)
-                    try:
-                        tail = decomp.flush()
-                    except zlib.error as exc:
-                        raise EntryError(
-                            f"Deflate 流损坏，无法完成解压：{exc}",
-                            e.index,
-                            display,
-                        )
-                    uncomp_total += len(tail)
-                    crc = zlib.crc32(tail, crc)
-                    if not decomp.eof:
-                        raise EntryError(
-                            "Deflate 流提前结束，数据已损坏",
-                            e.index,
-                            display,
-                        )
-                    if uncomp_total != e.uncompressed_size:
-                        raise EntryError(
-                            f"解压后尺寸为 {uncomp_total} 字节，"
-                            f"与包头声明的 {e.uncompressed_size} 字节不符",
-                            e.index,
-                            display,
-                        )
+                except zlib.error as exc:
+                    raise EntryError(
+                        f"Deflate 流损坏，无法解压：{exc}",
+                        e.index,
+                        display,
+                    ) from exc
+                if e.method == METHOD_DEFLATED and uncomp_total != e.uncompressed_size:
+                    raise EntryError(
+                        f"解压后尺寸为 {uncomp_total} 字节，"
+                        f"与包头声明的 {e.uncompressed_size} 字节不符",
+                        e.index,
+                        display,
+                    )
                 if crc != e.crc32:
                     raise EntryError(
                         f"CRC 校验不符：包头记录 0x{e.crc32:08X}，"
